@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: altcoin-ai-agent
+    runtime: python
+    plan: free
+    buildCommand: "echo Hazir"
+    startCommand: "python3 altcoin_ai_agent.py"
+    healthCheckPath: "/healthz"
