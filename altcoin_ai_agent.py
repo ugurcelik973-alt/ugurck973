@@ -40,10 +40,10 @@ from typing import Dict, List, Optional
 # ==============================================================================
 @dataclass(frozen=True)
 class RiskConfig:
-    initial_capital_usd: float = 150.0       # ~5.000 TL başlangıç karşılığı
+    initial_capital_usd: float = 250.0       # $250 başlangıç kasası
     max_open_positions: int = 3              # Aynı anda en fazla 3 farklı altcoin
-    max_risk_per_trade_pct: float = 0.015    # İşlem başına %1.5 risk (~75 TL)
-    max_daily_loss_pct: float = 0.03         # Günlük %3 zarar stopu (~150 TL)
+    max_risk_per_trade_pct: float = 0.015    # İşlem başına %1.5 risk ($3.75)
+    max_daily_loss_pct: float = 0.03         # Günlük %3 zarar stopu ($7.50)
     daily_profit_trigger_pct: float = 0.008  # Günlük %0.8 kârda trailing kilidi açılır
     trailing_keep_ratio: float = 0.65        # Tepe kârın %65'i taban olarak kilitlenir
     spot_fee_rate: float = 0.0005            # MEXC Spot %0.05 taker (%0 maker) komisyon
@@ -93,6 +93,8 @@ class OpenPosition:
     peak_price: float
     opened_at: str
     partial_taken: bool = False
+    rationale: str = ""
+    exchange: str = "MEXC"
 
 
 # ==============================================================================
@@ -363,7 +365,7 @@ class ArbitrageScanner:
                         "type": "TRIANGULAR_BINANCE",
                         "route": f"USDT -> {base} -> BTC -> USDT",
                         "net_profit_pct": round(net_pct, 3),
-                        "est_profit_on_150_usd": round(150.0 * (net_pct / 100.0), 2),
+                        "est_profit_usd": round(self.cfg.initial_capital_usd * (net_pct / 100.0), 2),
                     })
 
         cross_fee_mult = (1.0 - self.cfg.spot_fee_rate) ** 2
@@ -382,7 +384,7 @@ class ArbitrageScanner:
                     "symbol": sym,
                     "route": "Binance (Al) -> OKX (Sat)",
                     "net_profit_pct": round(net_b_to_o, 3),
-                    "est_profit_on_150_usd": round(150.0 * (net_b_to_o / 100.0), 2),
+                    "est_profit_usd": round(self.cfg.initial_capital_usd * (net_b_to_o / 100.0), 2),
                 })
             net_o_to_b = ((b_bid / o_ask) * cross_fee_mult - 1.0) * 100.0
             if net_o_to_b >= self.cfg.min_arb_net_pct:
@@ -391,7 +393,7 @@ class ArbitrageScanner:
                     "symbol": sym,
                     "route": "OKX (Al) -> Binance (Sat)",
                     "net_profit_pct": round(net_o_to_b, 3),
-                    "est_profit_on_150_usd": round(150.0 * (net_o_to_b / 100.0), 2),
+                    "est_profit_usd": round(self.cfg.initial_capital_usd * (net_o_to_b / 100.0), 2),
                 })
 
         return opportunities
@@ -439,6 +441,7 @@ class PositionManager:
     def __init__(self, cfg: RiskConfig) -> None:
         self.cfg = cfg
         self.open_positions: Dict[str, OpenPosition] = {}
+        self.closed_trades: List[Dict[str, object]] = []
 
     def check_and_update(
         self,
@@ -475,6 +478,18 @@ class PositionManager:
                 pos.notional_usd = round(pos.notional_usd - sell_notional, 2)
                 pos.partial_taken = True
                 pos.stop_loss = max(pos.stop_loss, round(pos.entry_price * 1.003, 6))
+                self.closed_trades.append({
+                    "closed_at": datetime.now(timezone.utc).isoformat(),
+                    "opened_at": pos.opened_at,
+                    "symbol": sym,
+                    "close_type": "KISMİ KÂR (%50)",
+                    "entry_price": pos.entry_price,
+                    "exit_price": price,
+                    "notional_usd": round(sell_notional, 2),
+                    "net_pnl_usd": round(net_pnl, 2),
+                    "net_pnl_pct": round((net_pnl / max(sell_notional, 1e-9)) * 100.0, 2),
+                })
+                self.closed_trades = self.closed_trades[-50:]
                 updates.append({
                     "status": "PARTIAL_TP_50PCT",
                     "symbol": sym,
@@ -505,6 +520,19 @@ class PositionManager:
                 if not dry_run:
                     exec_close = send_binance_testnet_order(sym, "SELL", pos.quantity)
 
+                close_label = "TRAILING KÂR STOP" if close_reason == "TRAILING_PROFIT_STOP" else "STOP LOSS"
+                self.closed_trades.append({
+                    "closed_at": datetime.now(timezone.utc).isoformat(),
+                    "opened_at": pos.opened_at,
+                    "symbol": sym,
+                    "close_type": close_label,
+                    "entry_price": pos.entry_price,
+                    "exit_price": price,
+                    "notional_usd": round(pos.notional_usd, 2),
+                    "net_pnl_usd": round(net_pnl, 2),
+                    "net_pnl_pct": round((net_pnl / max(pos.notional_usd, 1e-9)) * 100.0, 2),
+                })
+                self.closed_trades = self.closed_trades[-50:]
                 to_close.append(sym)
                 updates.append({
                     "status": f"CLOSED_{close_reason}",
@@ -725,7 +753,22 @@ class AICoordinator:
         best = available[0]
         stop_distance = best.price * max(0.02, min(0.06, best.spread_proxy_pct * 0.45))
         entry = best.price
-        news_note = f" | Haber/Airdrop puanı: {best.news_score}" if best.news_score > 0 else ""
+        day_range = max(best.high_24h - best.low_24h, 1e-9)
+        range_pos_pct = int(round(((best.price - best.low_24h) / day_range) * 100))
+        target_pct = (stop_distance * 2.2) / max(entry, 1e-9)
+        ratio = target_pct / max(best.spread_proxy_pct, 0.02)
+        min_hrs = max(2, int(round(ratio * 10)))
+        max_hrs = max(min_hrs + 4, int(round(ratio * 24)))
+        parts = [
+            f"24s Trend: +%{best.change_24h_pct:.2f}",
+            f"Gün içi zirve: %{range_pos_pct}",
+            f"Tahmini Süre: ~{min_hrs}–{max_hrs} saat",
+            f"Hacim: ${best.volume_24h_usd/1e6:.1f}M",
+            f"Borsa: {'MEXC (Erken)' if best.mexc_only else best.exchange}",
+        ]
+        if best.news_score > 0:
+            hits_str = f" ({best.news_hits[0][:55]}...)" if best.news_hits else ""
+            parts.append(f"Haber/Trend Puanı: +{best.news_score}{hits_str}")
         return TradeDecision(
             symbol=best.symbol,
             action="BUY",
@@ -734,7 +777,7 @@ class AICoordinator:
             take_profit=round(entry + stop_distance * 2.2, 8),
             leverage=1,
             confidence=min(0.90, 0.70 + best.news_score * 0.03),
-            rationale=f"24s hacim ${best.volume_24h_usd/1e6:.1f}M, değişim %{best.change_24h_pct:.2f}{news_note}.",
+            rationale=" · ".join(parts),
         )
 
 
@@ -870,6 +913,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </table>
     </div>
 
+    <div class="card">
+      <div class="label">KAPANAN İŞLEMLER &amp; GERÇEKLEŞEN KÂR/ZARAR GEÇMİŞİ</div>
+      <table>
+        <thead><tr><th>Kapanış (UTC)</th><th>Parite</th><th>Kapanış Türü</th><th>İşlem Tutarı</th><th>Giriş → Çıkış</th><th>Net Kâr/Zarar</th></tr></thead>
+        <tbody id="tClosedTrades"></tbody>
+        <tfoot id="tClosedFoot"></tfoot>
+      </table>
+    </div>
+
     <div class="grid2">
       <div class="card">
         <div class="label">EN GÜÇLÜ 5 ALTCOIN ADAYI (CANLI FİYAT)</div>
@@ -923,7 +975,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         totalNotional += notional;
         totalUnrl += unrl;
         return `<tr>
-          <td><strong>${p.symbol}</strong></td>
+          <td><strong>${p.symbol}</strong> <span class="badge">${p.exchange || 'MEXC'}</span><div class="hint" style="margin-top:3px;color:#7dd3fc;max-width:340px;line-height:1.35;">${p.rationale || 'Yükseliş trendi + hacim kriteriyle seçildi.'}</div></td>
           <td><strong>$${notional.toFixed(2)}</strong><div class="hint" style="margin-top:2px;">${Number(p.quantity).toFixed(4)} adet (%${allocPct.toFixed(0)})</div></td>
           <td>$${p.entry_price}</td>
           <td><strong>$${curP}</strong> / $${peakP}</td>
@@ -956,7 +1008,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       document.getElementById('tCoins').innerHTML = (cur.top_altcoins || []).map(c => {
         const p = livePrices[c.symbol] ?? c.price;
-        return `<tr><td><strong>${c.symbol}</strong></td><td><span class="badge ${c.mexc_only ? 'badge-bull' : ''}">${c.mexc_only ? 'MEXC (Erken)' : (c.exchange || 'MEXC')}</span></td><td><strong>$${p}</strong></td><td class="${c.change_24h_pct >= 0 ? 'green' : 'red'}">${Number(c.change_24h_pct || 0).toFixed(2)}%</td><td>${c.news_score}</td></tr>`;
+        return `<tr><td><strong>${c.symbol}</strong><div class="hint" style="margin-top:2px;">Hacim: $${c.volume_m ?? '—'}M · Zirve: %${c.range_pos_pct ?? '—'}</div></td><td><span class="badge ${c.mexc_only ? 'badge-bull' : ''}">${c.mexc_only ? 'MEXC (Erken)' : (c.exchange || 'MEXC')}</span></td><td><strong>$${p}</strong></td><td class="${c.change_24h_pct >= 0 ? 'green' : 'red'}">${Number(c.change_24h_pct || 0).toFixed(2)}%</td><td>${c.news_score}</td></tr>`;
       }).join('') || '<tr><td colspan="5" class="empty">Aday bulunamadı</td></tr>';
     }
 
@@ -980,7 +1032,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('kGemini').textContent = cur.gemini_active ? 'Gemini API: Aktif' : 'Gemini API: Anahtar bekleniyor (Negatif filtre aktif)';
 
         document.getElementById('tArb').innerHTML = (cur.arbitrage_opportunities || []).map(a =>
-          `<tr><td>${a.type}</td><td>${a.route}</td><td class="green">+%${a.net_profit_pct}</td><td>$${a.est_profit_on_150_usd}</td></tr>`
+          `<tr><td>${a.type}</td><td>${a.route}</td><td class="green">+%${a.net_profit_pct}</td><td>$${a.est_profit_usd ?? a.est_profit_on_150_usd}</td></tr>`
         ).join('') || '<tr><td colspan="4" class="empty">Şu an kârlı arbitraj farkı yok</td></tr>';
 
         const gReviews = cur.gemini_reviews || {};
@@ -991,6 +1043,32 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           return `<div style="margin-bottom:8px;"><span class="badge">${coin}</span>${gBadge} <span style="font-size:12px;color:#cbd5e1;">${list[0]}</span>${gText}</div>`;
         }).join('');
         document.getElementById('newsBox').innerHTML = newsHtml || '<div class="empty">Son taramada yeni airdrop/gelişme haberi yakalanmadı.</div>';
+
+        const closedList = data.closed_trades || cur.closed_trades || [];
+        let closedTotal = 0;
+        let winCnt = 0;
+        document.getElementById('tClosedTrades').innerHTML = closedList.map(ct => {
+          const pnl = Number(ct.net_pnl_usd || 0);
+          closedTotal += pnl;
+          if (pnl > 0) winCnt++;
+          const badgeCls = pnl >= 0 ? 'badge-bull' : 'badge-bear';
+          return `<tr>
+            <td>${String(ct.closed_at || '').slice(5, 19).replace('T', ' ')}</td>
+            <td><strong>${ct.symbol}</strong></td>
+            <td><span class="badge ${badgeCls}">${ct.close_type}</span></td>
+            <td>$${Number(ct.notional_usd || 0).toFixed(2)}</td>
+            <td>$${ct.entry_price} → $${ct.exit_price}</td>
+            <td class="${pnl >= 0 ? 'green' : 'red'}"><strong>${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}</strong> (${ct.net_pnl_pct >= 0 ? '+' : ''}%${Number(ct.net_pnl_pct || 0).toFixed(2)})</td>
+          </tr>`;
+        }).join('') || '<tr><td colspan="6" class="empty">Henüz kapanan işlem yok.</td></tr>';
+
+        document.getElementById('tClosedFoot').innerHTML = closedList.length > 0
+          ? `<tr style="background:#0f172a;font-weight:700;">
+               <td colspan="3">TOPLAM (${closedList.length} işlem · ${winCnt} kâr / ${closedList.length - winCnt} zarar)</td>
+               <td colspan="2" style="color:#94a3b8;font-weight:400;">Gerçekleşen toplam net sonuç</td>
+               <td class="${closedTotal >= 0 ? 'green' : 'red'}">${closedTotal >= 0 ? '+' : ''}$${closedTotal.toFixed(2)}</td>
+             </tr>`
+          : '';
 
         document.getElementById('tLogs').innerHTML = (data.history || []).slice().reverse().map(h =>
           `<tr><td>${h.timestamp.slice(11,19)}</td><td>${h.data_source}</td><td>${h.ai_decision ? h.ai_decision.symbol : '—'}</td><td>${h.execution?.reason || '—'}</td></tr>`
@@ -1085,6 +1163,8 @@ class AgentRuntime:
                         take_profit=decision.take_profit,
                         peak_price=decision.entry_price,
                         opened_at=datetime.now(timezone.utc).isoformat(),
+                        rationale=decision.rationale,
+                        exchange=next((c.exchange for c in candidates if c.symbol == sym), "MEXC"),
                     )
                     execution = (
                         {"sent": False, "reason": f"DRY_RUN sanal pozisyon açıldı ({sym})."}
@@ -1108,9 +1188,19 @@ class AgentRuntime:
                 "daily_floor_usd": round(self.tracker.current_floor(), 2),
                 "max_open_positions": self.cfg.max_open_positions,
                 "open_positions": [p.__dict__ for p in self.pos_manager.open_positions.values()],
+                "closed_trades": list(reversed(self.pos_manager.closed_trades[-30:])),
                 "position_updates": pos_updates,
                 "top_altcoins": [
-                    {"symbol": c.symbol, "exchange": c.exchange, "mexc_only": c.mexc_only, "price": c.price, "change_24h_pct": c.change_24h_pct, "news_score": c.news_score}
+                    {
+                        "symbol": c.symbol,
+                        "exchange": c.exchange,
+                        "mexc_only": c.mexc_only,
+                        "price": c.price,
+                        "change_24h_pct": c.change_24h_pct,
+                        "news_score": c.news_score,
+                        "volume_m": round(c.volume_24h_usd / 1e6, 1),
+                        "range_pos_pct": int(round(((c.price - c.low_24h) / max(c.high_24h - c.low_24h, 1e-9)) * 100)),
+                    }
                     for c in candidates
                 ],
                 "ai_decision": decision.__dict__ if decision else None,
@@ -1139,7 +1229,7 @@ def start_web_panel(runtime: AgentRuntime, port: int = 8765, host: str = "127.0.
                 return
 
             if self.path == "/api/status":
-                payload = json.dumps({"latest": runtime.latest_record, "history": runtime.history}, ensure_ascii=False).encode("utf-8")
+                payload = json.dumps({"latest": runtime.latest_record, "history": runtime.history, "closed_trades": list(reversed(runtime.pos_manager.closed_trades[-30:]))}, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
